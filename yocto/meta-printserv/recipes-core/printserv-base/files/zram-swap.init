@@ -1,0 +1,27 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          zram-swap
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: compressed swap in RAM (zram)
+### END INIT INFO
+ZRAM_SWAP_MB=128
+[ -r /etc/printserv/printserv.conf ] && . /etc/printserv/printserv.conf
+case "$1" in
+  start)
+    [ "${ZRAM_SWAP_MB:-0}" -gt 0 ] 2>/dev/null || exit 0
+    [ -e /sys/block/zram0/disksize ] || modprobe zram 2>/dev/null
+    [ -e /sys/block/zram0/disksize ] || { echo "zram not available"; exit 0; }
+    grep -q '^/dev/zram0 ' /proc/swaps && exit 0
+    echo "Enabling ${ZRAM_SWAP_MB} MiB zram swap"
+    echo $((ZRAM_SWAP_MB * 1024 * 1024)) > /sys/block/zram0/disksize
+    mkswap /dev/zram0 >/dev/null && swapon -p 100 /dev/zram0
+    ;;
+  stop)
+    grep -q '^/dev/zram0 ' /proc/swaps && swapoff /dev/zram0
+    [ -e /sys/block/zram0/reset ] && echo 1 > /sys/block/zram0/reset
+    ;;
+  status) cat /proc/swaps ;;
+  *) echo "Usage: $0 {start|stop|status}"; exit 1 ;;
+esac
+exit 0

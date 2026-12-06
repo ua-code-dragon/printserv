@@ -1,0 +1,33 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          printserv-sysctl
+# Default-Start:     S
+# Short-Description: kernel settings: /etc/sysctl.d/*.conf, MT6572 deep idle
+### END INIT INFO
+# DPIDLE_STATE can be overridden for tests.
+DPIDLE_STATE=${DPIDLE_STATE:-/sys/power/dpidle_state}
+DEEP_IDLE=auto
+[ -r /etc/printserv/printserv.conf ] && . /etc/printserv/printserv.conf
+
+# MT6572 deep idle (power saving when the system is idle). The vendor kernel prints
+# ~15 debug lines on every deep idle exit, several times a second. The printserv kernel
+# has them switched off (it shows "dpidle_log=" in $DPIDLE_STATE); with an unpatched
+# kernel (e.g. Orange Pi's boot_sd.img) deep idle is switched off in "auto" mode.
+deep_idle() {
+    [ -w "$DPIDLE_STATE" ] || return 0
+    case "$DEEP_IDLE" in
+        on|yes|1)  echo 1 > "$DPIDLE_STATE" ;;
+        off|no|0)  echo 0 > "$DPIDLE_STATE" ;;
+        *)  if grep -q "^dpidle_log=" "$DPIDLE_STATE"; then
+                echo "deep idle: on (quiet kernel)"
+            else
+                echo 0 > "$DPIDLE_STATE"
+                echo "deep idle: off (kernel without the quiet deep idle patch, DEEP_IDLE=auto)"
+            fi ;;
+    esac
+}
+
+[ "$1" = start ] || exit 0
+for f in /etc/sysctl.d/*.conf; do [ -r "$f" ] && sysctl -q -p "$f" >/dev/null 2>&1; done
+deep_idle
+exit 0

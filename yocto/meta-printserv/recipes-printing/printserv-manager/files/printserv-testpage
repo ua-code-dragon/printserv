@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""printserv-testpage [PRINTER] – print the printserv test page (default printer if omitted).
+   printserv-testpage --stdout  – write the PostScript to stdout"""
+import sys
+sys.path.insert(0, "/usr/lib/printserv")
+import printserv_common as pc  # noqa: E402
+
+args = sys.argv[1:]
+if args and args[0] in ("-h", "--help"):
+    print(__doc__)
+    sys.exit(0)
+if args and args[0] == "--stdout":
+    sys.stdout.buffer.write(pc.make_testpage("(stdout)"))
+    sys.exit(0)
+printer = args[0] if args else (pc.cups_get_default() or pc.load_config()["DEFAULT_PRINTER_NAME"])
+rc, out, err = pc.print_file(printer, pc.make_testpage(printer), "printserv test page")
+print(out.strip() or err.strip())
+sys.exit(rc)

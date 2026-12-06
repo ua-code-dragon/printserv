@@ -1,0 +1,7 @@
+# printserv WiFi configuration
+# Change it with:  sudo printserv-wifi set "<SSID>" "<password>"
+ctrl_interface=/var/run/wpa_supplicant
+ctrl_interface_group=0
+update_config=1
+country=@COUNTRY@
+ap_scan=1

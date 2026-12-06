@@ -1,0 +1,5 @@
+#!/bin/sh
+# called by busybox ntpd (-S) after time changes: keep the RTC in sync (best effort)
+[ "$1" = "step" ] || [ "$1" = "stratum" ] || exit 0
+[ -e /dev/rtc0 ] && hwclock -w -u 2>/dev/null
+exit 0

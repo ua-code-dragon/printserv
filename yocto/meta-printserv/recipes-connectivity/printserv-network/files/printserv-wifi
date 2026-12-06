@@ -1,0 +1,63 @@
+#!/bin/sh
+# printserv-wifi – manage the WiFi client configuration of the print server
+#
+#   printserv-wifi status                      show connection state and IP address
+#   printserv-wifi scan                        list visible networks
+#   printserv-wifi set "<SSID>" "<password>"   replace the configured network and reconnect
+#   printserv-wifi set-open "<SSID>"           open (unencrypted) network
+#   printserv-wifi restart                     restart wpa_supplicant + DHCP
+set -e
+CONF=/etc/wpa_supplicant.conf
+IFACE=wlan0
+
+need_root() { [ "$(id -u)" = 0 ] || { echo "Run as root (sudo $0 $*)"; exit 1; }; }
+
+header() {
+    # keep the global part of the existing file (everything before the first network block)
+    if [ -f $CONF ]; then
+        awk '/^[[:space:]]*network=/{exit} {print}' $CONF
+    else
+        printf 'ctrl_interface=/var/run/wpa_supplicant\nctrl_interface_group=0\nupdate_config=1\nap_scan=1\n'
+    fi
+}
+
+case "$1" in
+    status)
+        wpa_cli -i $IFACE status 2>/dev/null || echo "wpa_supplicant not running"
+        ip -4 addr show dev $IFACE 2>/dev/null | sed -n 's/.*inet \([0-9.\/]*\).*/IPv4: \1/p'
+        ;;
+    scan)
+        wpa_cli -i $IFACE scan >/dev/null 2>&1 || true
+        sleep 4
+        wpa_cli -i $IFACE scan_results
+        ;;
+    set)
+        need_root "$@"
+        [ -n "$2" ] && [ -n "$3" ] || { echo "usage: $0 set \"<SSID>\" \"<password>\""; exit 1; }
+        TMP=$(mktemp)
+        header > "$TMP"
+        # wpa_passphrase stores the PSK hashed; drop the commented clear text line
+        wpa_passphrase "$2" "$3" | grep -v '^[[:space:]]*#psk=' \
+            | awk '/^}/ { print "\tscan_ssid=1" } { print }' >> "$TMP"
+        install -m 0600 "$TMP" $CONF; rm -f "$TMP"
+        echo "WiFi set to \"$2\" - reconnecting..."
+        /etc/init.d/printserv-network restart
+        ;;
+    set-open)
+        need_root "$@"
+        [ -n "$2" ] || { echo "usage: $0 set-open \"<SSID>\""; exit 1; }
+        TMP=$(mktemp)
+        header > "$TMP"
+        printf 'network={\n\tssid="%s"\n\tkey_mgmt=NONE\n\tscan_ssid=1\n}\n' "$2" >> "$TMP"
+        install -m 0600 "$TMP" $CONF; rm -f "$TMP"
+        /etc/init.d/printserv-network restart
+        ;;
+    restart)
+        need_root "$@"
+        /etc/init.d/printserv-network restart
+        ;;
+    *)
+        sed -n '2,9s/^# \{0,1\}//p' "$0"
+        exit 1
+        ;;
+esac

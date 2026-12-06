@@ -1,0 +1,54 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          samba
+# Required-Start:    $network cups
+# Required-Stop:
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Samba (smbd, nmbd, samba-bgqd): CUPS printers for Windows clients
+### END INIT INFO
+# printserv replacement of the upstream script (that one has no restart and its
+# "ps -e" does not work with busybox).
+# samba-bgqd reads the printer list from CUPS. Samba >= 4.16 starts it only on demand
+# (via rpcd_spoolss), so without starting it here the printers would not be shared
+# until some client happened to use the spoolss service.
+CONF=/etc/samba/smb.conf
+PIDDIR=/run
+DAEMONS="smbd nmbd samba-bgqd"
+
+pid() { cat $PIDDIR/$1.pid 2>/dev/null; }
+alive() { p=$(pid $1); [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+
+start() {
+    echo "Starting Samba"
+    mkdir -p /var/log/samba /run/samba /var/spool/samba /var/lib/samba/private
+    chmod 1777 /var/spool/samba
+    alive smbd || /usr/sbin/smbd -D -s $CONF
+    alive nmbd || /usr/sbin/nmbd -D -l /var/log/samba -s $CONF
+    alive samba-bgqd || /usr/libexec/samba/samba-bgqd -s $CONF
+}
+
+stop() {
+    echo "Stopping Samba"
+    for d in samba-bgqd samba-dcerpcd nmbd smbd; do
+        p=$(pid $d); [ -n "$p" ] && kill "$p" 2>/dev/null
+    done
+    i=0; while [ $i -lt 10 ]; do
+        busy=0; for d in $DAEMONS; do alive $d && busy=1; done
+        [ $busy = 0 ] && break; sleep 1; i=$((i+1))
+    done
+    for d in $DAEMONS; do alive $d && kill -9 "$(pid $d)"; rm -f $PIDDIR/$d.pid; done
+}
+
+case "$1" in
+    start)   start ;;
+    stop)    stop ;;
+    restart|force-reload) stop; start ;;
+    reload)  for d in $DAEMONS; do alive $d && kill -HUP "$(pid $d)"; done ;;
+    status)
+        rc=0; for d in $DAEMONS; do
+            if alive $d; then echo "$d is running"; else echo "$d is stopped"; rc=3; fi
+        done; exit $rc ;;
+    *) echo "Usage: $0 {start|stop|restart|reload|status}"; exit 1 ;;
+esac
+exit 0

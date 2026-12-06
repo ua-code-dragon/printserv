@@ -1,0 +1,6 @@
+
+printserv print server \n (\l)
+  Web interface : http://\n/   (or http://<IP address>/)
+  CUPS          : http://\n:631/
+  Windows       : \\\\\n\\
+

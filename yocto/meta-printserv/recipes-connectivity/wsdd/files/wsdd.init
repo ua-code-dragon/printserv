@@ -1,0 +1,39 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          wsdd
+# Required-Start:    $network $local_fs
+# Required-Stop:
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Announce this host to Windows (WS-Discovery)
+### END INIT INFO
+DAEMON=/usr/sbin/wsdd
+PIDFILE=/var/run/wsdd.pid
+LOGFILE=/var/log/wsdd.log
+[ -x $DAEMON ] || exit 0
+
+workgroup() {
+    sed -n 's/^[[:space:]]*workgroup[[:space:]]*=[[:space:]]*//Ip' /etc/samba/smb.conf 2>/dev/null | head -n1
+}
+
+case "$1" in
+  start)
+    echo "Starting wsdd"
+    WG=$(workgroup); [ -n "$WG" ] || WG=WORKGROUP
+    NAME=$(hostname | tr 'a-z' 'A-Z')
+    start-stop-daemon -S -b -m -p $PIDFILE -x /bin/sh -- -c \
+        "exec /usr/bin/python3 $DAEMON --shortlog -w '$WG' -n '$NAME' -u nobody:nogroup >>$LOGFILE 2>&1"
+    ;;
+  stop)
+    echo "Stopping wsdd"
+    start-stop-daemon -K -p $PIDFILE -q; rm -f $PIDFILE
+    ;;
+  restart)
+    $0 stop; sleep 1; $0 start
+    ;;
+  status)
+    if start-stop-daemon -K -t -q -p $PIDFILE; then echo "wsdd running"; else echo "wsdd stopped"; exit 3; fi
+    ;;
+  *) echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac
+exit 0

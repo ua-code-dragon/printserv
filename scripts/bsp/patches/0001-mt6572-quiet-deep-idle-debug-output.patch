@@ -1,0 +1,120 @@
+printserv: silence the MT6572 deep idle debug output
+
+On every deep idle exit the vendor kernel prints the wake-up reason, timer values,
+a GPT register dump, "[SPM] Deep Idle/WDT with ..." (KERN_CRIT) and "[WDT] suspend/
+resume" - several times a second on an idle headless system, synchronously on the
+UART console. Print these only when enabled: echo log 1 > /sys/power/dpidle_state
+(cat /sys/power/dpidle_state shows dpidle_log=0/1).
+Applies to OrangePi3G-iot_external (b8a66e9b) with patch -p1 -d external.
+
+--- a/mediatek/platform/mt6572/kernel/core/mt_idle.c
++++ b/mediatek/platform/mt6572/kernel/core/mt_idle.c
+@@ -639,6 +639,11 @@
+ 
+ static int dpidle_cpu_pdn = 1;
+ static int dpidle_cpu_pwrlevel =0;//level1
++/* printserv: the deep idle debug output (wake up reason, timers, GPT registers,
++ * SPM and WDT messages) is printed on every deep idle exit, i.e. several times a
++ * second on an idle headless system. Off by default:
++ *   echo log 1 > /sys/power/dpidle_state   switches it on again. */
++int dpidle_log = 0;
+ 
+ #if ( IDLE_DPIDLE_STRESS == 1)
+ extern u32 cpu_power_down_cnt;
+@@ -671,6 +676,7 @@
+ #if ( IDLE_DPIDLE_STRESS == 0)
+ 
+             spm_go_to_dpidle(dpidle_cpu_pdn, dpidle_cpu_pwrlevel);
++            if (dpidle_log) {
+             printk("deepidle %s\n",spm_get_wake_up_result(SPM_PCM_DEEP_IDLE));   
+             //printk("cpu_pdn_cnt %d\n",cpu_power_down_cnt); 
+ #if 1
+@@ -683,6 +689,7 @@
+ 
+ 
+ #endif            
++            }
+             ret = 1;
+ #else
+             preempt_disable();
+@@ -854,6 +861,7 @@
+     p += sprintf(p, "*********** deep idle state ************\n");
+     p += sprintf(p, "dpidle_cpu_pdn = %d\n", dpidle_cpu_pdn);
+     p += sprintf(p, "dpidle_time_critera=%u\n", dpidle_time_critera);
++    p += sprintf(p, "dpidle_log=%d\n", dpidle_log);
+ 
+     for (i = 0; i < NR_REASONS; i++) {
+         p += sprintf(p, "[%d]dpidle_block_cnt[%s]=%lu\n", i, reason_name[i], 
+@@ -873,6 +881,7 @@
+     p += sprintf(p, "dpidle help:   cat /sys/power/dpidle_state\n");
+     p += sprintf(p, "switch on/off: echo [dpidle] 1/0 > /sys/power/dpidle_state\n");
+     p += sprintf(p, "cpupdn on/off: echo cpupdn 1/0 > /sys/power/dpidle_state\n");
++    p += sprintf(p, "log on/off:    echo log 1/0 > /sys/power/dpidle_state\n");
+     p += sprintf(p, "en_dp_by_bit:  echo enable id > /sys/power/dpidle_state\n");
+     p += sprintf(p, "dis_dp_by_bit: echo disable id > /sys/power/dpidle_state\n");
+     p += sprintf(p, "modify tm_cri: echo time value(dec) > /sys/power/dpidle_state\n");
+@@ -897,6 +906,8 @@
+             disable_dpidle_by_bit(param);
+         } else if (!strcmp(cmd, "cpupdn")) {
+             dpidle_cpu_pdn = !!param;
++        } else if (!strcmp(cmd, "log")) {
++            dpidle_log = !!param;
+         } else if (!strcmp(cmd, "time")) {
+             dpidle_time_critera = param;
+         } else if (!strcmp(cmd, "bypass")) {
+--- a/mediatek/platform/mt6572/kernel/core/mt_spm_pcm.c
++++ b/mediatek/platform/mt6572/kernel/core/mt_spm_pcm.c
+@@ -423,6 +423,8 @@
+     return true; 
+ }
+ 
++extern int dpidle_log;   /* printserv, mt_idle.c */
++
+ bool spm_init_pcm(SPM_PCM_CONFIG* pcm_config)
+ {
+   u32 timer_val,wdt_timer_val;
+@@ -430,7 +432,10 @@
+ 
+   pcm_config_curr =   pcm_config;
+     
+-    if(pcm_config->scenario == SPM_PCM_DEEP_IDLE)
++    /* printserv: deep idle and the SPM WDT run several times a second -> only with dpidle_log */
++    if((pcm_config->scenario == SPM_PCM_DEEP_IDLE || pcm_config->scenario == SPM_PCM_WDT) && !dpidle_log)
++        { /* quiet */ }
++    else if(pcm_config->scenario == SPM_PCM_DEEP_IDLE)
+         spm_crit2("%s with cpu_pdn=%d, pwr_level=%d, infra_pdn=%d\n",pcm_scenario[pcm_config->scenario],pcm_config->cpu_pdn,pcm_config->pcm_pwrlevel,pcm_config->infra_pdn);
+     else
+         spm_crit2("%s with cpu_pdn=%d, infra_pdn=%d\n",pcm_scenario[pcm_config->scenario],pcm_config->cpu_pdn,pcm_config->infra_pdn);
+--- a/mediatek/platform/mt6572/kernel/drivers/wdt/mtk_wdt.c
++++ b/mediatek/platform/mt6572/kernel/drivers/wdt/mtk_wdt.c
+@@ -621,6 +621,8 @@
+    printk("******** MTK WDT driver shutdown done ********\n" );
+ }
+ 
++extern int dpidle_log;   /* printserv, mt_idle.c: also called on every deep idle entry */
++
+ void mtk_wd_suspend(void)
+ {
+ 	if ( g_wdt_enable == 1 ) 
+@@ -631,8 +633,10 @@
+ 
+ 			mtk_wdt_restart(WD_TYPE_NORMAL);
+ 	}
++	if (dpidle_log) {
+ 	aee_sram_printk("[WDT] suspend\n");
+ 	printk("[WDT] suspend\n");
++	}
+ }
+ 
+ void mtk_wd_resume(void)
+@@ -644,8 +648,10 @@
+ 		mtk_wdt_restart(WD_TYPE_NORMAL);
+ 	}
+ 
++	if (dpidle_log) {
+ 	aee_sram_printk("[WDT] resume(%d)\n", g_wdt_enable);
+ 	printk("[WDT] resume(%d)\n", g_wdt_enable);
++	}
+ }
+ 
+ void mtk_wdt_suspend(void)

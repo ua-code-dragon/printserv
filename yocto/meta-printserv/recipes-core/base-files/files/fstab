@@ -1,0 +1,8 @@
+# printserv /etc/fstab
+# The root file system is the whole microSD card (/dev/mmcblk1) or the eMMC
+# SYSTEM partition (/dev/mmcblk0p4); the kernel mounts it read-write.
+/dev/root            /                    auto       defaults,noatime,commit=60   0  0
+proc                 /proc                proc       defaults              0  0
+devpts               /dev/pts             devpts     mode=0620,ptmxmode=0666,gid=5      0  0
+tmpfs                /run                 tmpfs      mode=0755,nodev,nosuid,strictatime 0  0
+tmpfs                /var/volatile        tmpfs      defaults,size=48m     0  0

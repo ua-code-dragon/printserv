@@ -1,0 +1,3 @@
+# printserv: pass unrecognised data (e.g. ZjStream/PCL produced by a printer driver
+# on a Windows/macOS client and sent through Samba or IPP) unchanged to the printer.
+application/octet-stream	application/vnd.cups-raw	0	-

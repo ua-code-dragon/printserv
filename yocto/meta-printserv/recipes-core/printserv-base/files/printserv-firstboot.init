@@ -1,0 +1,44 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          printserv-firstboot
+# Required-Start:    $local_fs
+# Default-Start:     2 3 4 5
+# Short-Description: one-time setup: SMB print account (optional: grow root fs)
+### END INIT INFO
+# Runs at every boot but does its work only once (marker file).
+DONE=/var/lib/printserv/firstboot.done
+CONF=/etc/printserv/printserv.conf
+SMB_PRINT_USER=print; SMB_PRINT_PASSWORD=print
+FIRSTBOOT_RESIZE=no
+[ -r $CONF ] && . $CONF
+
+log() { echo "printserv-firstboot: $*"; logger -t printserv-firstboot "$*" 2>/dev/null || true; }
+
+grow_rootfs() {
+    # Find the root block device (kernel cmdline root=...) and grow the ext4 fs to fill it.
+    root=$(sed -n 's/.*root=\([^ ]*\).*/\1/p' /proc/cmdline)
+    [ -b "$root" ] || { log "root device '$root' not found, not resizing"; return; }
+    log "growing root filesystem on $root"
+    resize2fs "$root" 2>&1 | logger -t printserv-firstboot 2>/dev/null || true
+}
+
+smb_account() {
+    command -v smbpasswd >/dev/null || return
+    id "$SMB_PRINT_USER" >/dev/null 2>&1 || return
+    printf '%s\n%s\n' "$SMB_PRINT_PASSWORD" "$SMB_PRINT_PASSWORD" | \
+        smbpasswd -s -a "$SMB_PRINT_USER" >/dev/null 2>&1 && log "SMB account '$SMB_PRINT_USER' set"
+}
+
+case "$1" in
+  start)
+    [ -e $DONE ] && exit 0
+    mkdir -p /var/lib/printserv
+    case "$FIRSTBOOT_RESIZE" in yes|1|on) grow_rootfs ;; *) log "root filesystem not resized (FIRSTBOOT_RESIZE=$FIRSTBOOT_RESIZE)" ;; esac
+    smb_account
+    date > $DONE
+    sync
+    ;;
+  reset) rm -f $DONE ;;
+  *) ;;
+esac
+exit 0

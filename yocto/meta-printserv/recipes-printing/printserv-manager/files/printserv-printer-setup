@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""
+printserv-printer-setup – create/repair CUPS print queues.
+
+  --ensure-default   create the default queue (HP LaserJet 1022, foo2zjs) if missing
+  --auto             detect USB printers and create a queue for every printer that
+                     has no queue yet, choosing a driver by IEEE-1284 device id or
+                     make and model (lpinfo -m)
+  --hotplug          like --auto, but detaches into the background (used by udev)
+  --list             show detected USB printers and configured queues
+
+Configuration: /etc/printserv/printserv.conf
+"""
+import argparse
+import gzip
+import os
+import re
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, "/usr/lib/printserv")
+import printserv_common as pc  # noqa: E402
+
+CFG = pc.load_config()
+
+
+def log(msg):
+    print(msg)
+    try:
+        import syslog
+        syslog.openlog("printserv-printer-setup")
+        syslog.syslog(msg)
+    except Exception:
+        pass
+
+
+def wait_for_cups(timeout=60):
+    end = time.time() + timeout
+    while time.time() < end:
+        rc, out, _ = pc.run(["lpstat", "-r"], timeout=10)
+        if rc == 0 and "is running" in out:
+            return True
+        time.sleep(2)
+    return False
+
+
+def queues():
+    """name -> device uri"""
+    rc, out, _ = pc.run(["lpstat", "-v"], timeout=20)
+    res = {}
+    if rc == 0:
+        for line in out.splitlines():
+            m = re.match(r"device for (\S+): (\S+)", line)
+            if m:
+                res[m.group(1)] = m.group(2)
+    return res
+
+
+def usb_devices_cups():
+    """Ask the CUPS usb backend: list of dicts(uri, make_model, device_id, info)."""
+    rc, out, err = pc.run(["lpinfo", "-l", "--include-schemes", "usb", "-v"], timeout=90)
+    devs, cur = [], None
+    for line in out.splitlines():
+        m = re.match(r"Device: uri = (\S+)", line)
+        if m:
+            cur = {"uri": m.group(1)}
+            devs.append(cur)
+            continue
+        m = re.match(r"\s+([\w-]+) = (.*)$", line)
+        if m and cur is not None:
+            cur[m.group(1).replace("-", "_")] = m.group(2).strip()
+    return [d for d in devs if d["uri"].startswith("usb://")]
+
+
+def strip_query(uri):
+    return uri.split("?", 1)[0]
+
+
+def ppd_file(path):
+    """lpadmin -P needs an uncompressed PPD file."""
+    if path.endswith(".gz"):
+        fd, tmp = tempfile.mkstemp(suffix=".ppd")
+        with gzip.open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
+            dst.write(src.read())
+        return tmp, True
+    return path, False
+
+
+def notify_samba():
+    """Make Samba share a new queue at once: samba-bgqd re-reads the CUPS printer
+    list on SIGHUP (otherwise it does so every 'printcap cache time' seconds)."""
+    try:
+        with open("/run/samba-bgqd.pid") as f:
+            os.kill(int(f.read().strip()), 1)
+    except (OSError, ValueError):
+        pass
+
+
+def create_queue(name, uri, info, location, ppd=None, model=None):
+    args = ["lpadmin", "-p", name, "-E", "-v", uri, "-D", info, "-L", location,
+            "-o", "printer-is-shared=true", "-o", "printer-error-policy=retry-job"]
+    tmp = None
+    if ppd:
+        path, is_tmp = ppd_file(ppd)
+        tmp = path if is_tmp else None
+        args += ["-P", path]
+    elif model:
+        args += ["-m", model]
+    paper = CFG.get("PAPER_SIZE", "A4")
+    if paper:
+        args += ["-o", "PageSize=%s" % paper, "-o", "media=%s" % paper]
+    rc, out, err = pc.run(args, timeout=60)
+    if tmp:
+        os.unlink(tmp)
+    if rc != 0:
+        log("lpadmin for %s failed: %s" % (name, (err or out).strip()))
+        return False
+    pc.run(["cupsenable", name])
+    pc.run(["cupsaccept", name])
+    log("created print queue %s -> %s" % (name, uri))
+    notify_samba()
+    return True
+
+
+def ensure_default():
+    name = CFG["DEFAULT_PRINTER_NAME"]
+    existing = queues()
+    if name in existing:
+        return True
+    ok = create_queue(name, CFG["DEFAULT_PRINTER_URI"], CFG["DEFAULT_PRINTER_INFO"],
+                      CFG["DEFAULT_PRINTER_LOCATION"], ppd=CFG["DEFAULT_PRINTER_PPD"])
+    if ok and len(existing) == 0:
+        pc.run(["lpadmin", "-d", name])
+    return ok
+
+
+def queue_name(make_model):
+    n = re.sub(r"[^A-Za-z0-9]+", "_", make_model).strip("_") or "USB_Printer"
+    return n[:60]
+
+
+def find_driver(dev):
+    """Return a CUPS driver name (lpinfo -m) for the device or None."""
+    candidates = []
+    if dev.get("device_id"):
+        rc, out, _ = pc.run(["lpinfo", "--device-id", dev["device_id"], "-m"], timeout=90)
+        candidates = [l.split(" ", 1) for l in out.splitlines() if l.strip()] if rc == 0 else []
+    if not candidates and dev.get("make_model") and dev["make_model"].lower() != "unknown":
+        rc, out, _ = pc.run(["lpinfo", "--make-and-model", dev["make_model"], "-m"], timeout=90)
+        candidates = [l.split(" ", 1) for l in out.splitlines() if l.strip()] if rc == 0 else []
+    candidates = [c for c in candidates if len(c) == 2 and c[0] not in ("raw", "everywhere")]
+    if not candidates:
+        return None
+    for drv, desc in candidates:
+        if "recommended" in desc.lower():
+            return drv
+    return candidates[0][0]
+
+
+def auto():
+    existing = queues()
+    used = {strip_query(u) for u in existing.values()}
+    devs = usb_devices_cups()
+    if not devs:
+        log("no USB printer found by CUPS")
+        return True
+    for dev in devs:
+        mm = dev.get("make_and_model") or dev.get("info") or "USB printer"
+        dev["make_model"] = mm
+        if dev["uri"] in existing.values() or strip_query(dev["uri"]) in used:
+            log("USB printer %s already has a queue" % mm)
+            continue
+        # Default HP LaserJet 1022 queue without serial number matches as well
+        if strip_query(dev["uri"]) == CFG["DEFAULT_PRINTER_URI"] and CFG["DEFAULT_PRINTER_NAME"] in existing:
+            continue
+        if CFG.get("AUTO_ADD_PRINTERS", "yes").lower() not in ("yes", "1", "true"):
+            log("USB printer %s found (auto add disabled)" % mm)
+            continue
+        drv = find_driver(dev)
+        if not drv:
+            log("USB printer %s found, but no driver – add it in the CUPS web interface "
+                "(http://<printserv>:631/admin) with a PPD file" % mm)
+            continue
+        create_queue(queue_name(mm), dev["uri"], mm, CFG["DEFAULT_PRINTER_LOCATION"], model=drv)
+    return True
+
+
+def list_all():
+    print("USB printers (sysfs):")
+    for d in pc.usb_printers():
+        print("  %s  %s %s  serial=%s" % (d["id"], d["manufacturer"], d["product"], d["serial"]))
+    print("USB printers (CUPS backend):")
+    for d in usb_devices_cups():
+        print("  %s  %s" % (d["uri"], d.get("device_id", "")))
+    print("Queues:")
+    for n, u in queues().items():
+        print("  %-30s %s" % (n, u))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ensure-default", action="store_true")
+    ap.add_argument("--auto", action="store_true")
+    ap.add_argument("--hotplug", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    a = ap.parse_args()
+    if a.hotplug:
+        # udev must not wait for us: detach and give CUPS / usblp time to settle
+        if os.fork() > 0:
+            return 0
+        os.setsid()
+        if os.fork() > 0:
+            os._exit(0)
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+        time.sleep(5)
+        a.auto = True
+    if not (a.ensure_default or a.auto or a.list):
+        ap.print_help()
+        return 1
+    if not wait_for_cups():
+        log("CUPS scheduler is not running")
+        return 1
+    ok = True
+    if a.ensure_default:
+        ok = ensure_default() and ok
+    if a.auto:
+        ok = auto() and ok
+    if a.list:
+        list_all()
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

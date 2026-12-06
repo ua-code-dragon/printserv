@@ -1,0 +1,5 @@
+# /etc/network/interfaces – loopback only.
+# wlan0 is managed by /etc/init.d/printserv-network (wpa_supplicant + udhcpc),
+# configure WiFi with:  sudo printserv-wifi set "<SSID>" "<password>"
+auto lo
+iface lo inet loopback

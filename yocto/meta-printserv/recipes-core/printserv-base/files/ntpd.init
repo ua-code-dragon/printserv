@@ -1,0 +1,22 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          ntpd
+# Required-Start:    $network
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: busybox NTP client (system clock)
+### END INIT INFO
+NTP_SERVERS="pool.ntp.org"
+[ -r /etc/printserv/printserv.conf ] && . /etc/printserv/printserv.conf
+PIDFILE=/var/run/ntpd.pid
+case "$1" in
+  start)
+    echo "Starting ntpd"
+    args=""; for s in $NTP_SERVERS; do args="$args -p $s"; done
+    start-stop-daemon -S -b -m -p $PIDFILE -x /usr/sbin/ntpd -- -n -S /etc/init.d/ntpd-sync-hwclock $args
+    ;;
+  stop) echo "Stopping ntpd"; start-stop-daemon -K -q -p $PIDFILE; rm -f $PIDFILE ;;
+  restart) $0 stop; sleep 1; $0 start ;;
+  *) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
+exit 0

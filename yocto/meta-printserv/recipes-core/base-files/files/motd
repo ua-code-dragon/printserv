@@ -1,0 +1,9 @@
+
+  printserv – network print server
+  ---------------------------------
+  Status / jobs / test page : http://<this host>/
+  WiFi setup                : sudo printserv-wifi set "<SSID>" "<password>"
+  Printer queues            : sudo printserv-printer-setup --list
+  Print a test page         : printserv-testpage
+  Logs                      : /var/log/messages, /var/log/cups/error_log
+

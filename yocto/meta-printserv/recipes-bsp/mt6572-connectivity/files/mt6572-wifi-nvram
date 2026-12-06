@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""
+mt6572-wifi-nvram - WiFi NVRAM file (MAC address, calibration) for the MT6572 WiFi driver
+
+The vendor kernel driver (conn_soc mt_wifi, glLoadNvram()) reads the file
+/data/nvram/APCFG/APRDEB/WIFI (WIFI_CFG_PARAM_STRUCT, 512 bytes, MAC address at offset 4)
+whenever WiFi is powered on. On Android, MediaTek's nvram daemon creates it from the factory
+data. Without it the firmware picks a random MAC address on every boot. The driver cannot
+change the MAC later ("set_mac_address" was removed from it), so the file is the only way.
+
+  mt6572-wifi-nvram ensure        create the file if missing, then apply WIFI_MAC
+                                  (/etc/printserv/printserv.conf); called by mt6572-wifi
+  mt6572-wifi-nvram show          print the MAC address in the file and where it came from
+  mt6572-wifi-nvram set-mac MAC   write MAC into the file (used at the next WiFi start:
+                                  sudo /etc/init.d/mt6572-wifi restart, or reboot)
+
+"ensure" takes, in this order:
+  1. the board's own factory file from the Android data partition still on the eMMC
+     (mounted read-only with "noload": nothing is written there) - original MAC + calibration
+  2. the MediaTek default file (/usr/share/mt6572-wifi/WIFI.default) with a stable,
+     locally administered MAC derived from the eMMC serial number (CID)
+Environment overrides (for tests): MT6572_NVRAM_DIR, MT6572_FACTORY_DIR, MT6572_CID_FILE,
+MT6572_CONF, MT6572_DEFAULT.
+"""
+import hashlib
+import os
+import re
+import subprocess
+import sys
+
+NV_DIR = os.environ.get("MT6572_NVRAM_DIR", "/data/nvram/APCFG/APRDEB")
+NV_FILE = os.path.join(NV_DIR, "WIFI")
+SOURCE_FILE = os.path.join(NV_DIR, ".printserv-source")
+DEFAULT = os.environ.get("MT6572_DEFAULT", "/usr/share/mt6572-wifi/WIFI.default")
+CONF = os.environ.get("MT6572_CONF", "/etc/printserv/printserv.conf")
+CID_FILE = os.environ.get("MT6572_CID_FILE", "/sys/block/mmcblk0/device/cid")
+FACTORY_DIR = os.environ.get("MT6572_FACTORY_DIR")      # tests: already mounted tree
+FACTORY_PARTS = ["/dev/mmcblk0p6", "/dev/mmcblk0p5", "/dev/mmcblk0p7"]  # USER first
+FACTORY_REL = "nvram/APCFG/APRDEB"
+MOUNTPOINT = "/run/mt6572-factory"
+SIZE = 512        # sizeof(WIFI_CFG_PARAM_STRUCT)
+MAC_OFF = 4       # OFFSET_OF(WIFI_CFG_PARAM_STRUCT, aucMacAddress)
+
+
+def log(msg):
+    print("mt6572-wifi-nvram: " + msg)
+    try:
+        subprocess.run(["logger", "-t", "mt6572-wifi-nvram", msg], check=False)
+    except OSError:
+        pass
+
+
+def parse_mac(text):
+    m = re.fullmatch(r"\s*([0-9A-Fa-f]{2})([:-]?)([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})\2"
+                     r"([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})\s*", text or "")
+    if not m:
+        return None
+    mac = bytes(int(m.group(i), 16) for i in (1, 3, 4, 5, 6, 7))
+    return mac if valid_mac(mac) else None
+
+
+def valid_mac(mac):
+    return len(mac) == 6 and mac != b"\0" * 6 and mac != b"\xff" * 6 and not (mac[0] & 1)
+
+
+def fmt(mac):
+    return ":".join("%02x" % b for b in mac)
+
+
+def conf_value(key):
+    try:
+        with open(CONF) as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
+def stable_mac():
+    """Locally administered unicast MAC from the eMMC CID (unique per chip, never changes)."""
+    try:
+        with open(CID_FILE) as f:
+            cid = f.read().strip()
+    except OSError:
+        cid = ""
+    seed = hashlib.sha256(("printserv-wlan0:" + cid).encode()).digest() if cid else os.urandom(6)
+    return bytes([0x02]) + seed[:5], ("eMMC CID" if cid else "random (no eMMC CID)")
+
+
+def read_file(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write_nvram(data, source):
+    os.makedirs(NV_DIR, exist_ok=True)
+    tmp = NV_FILE + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, NV_FILE)
+    with open(SOURCE_FILE, "w") as f:
+        f.write(source + "\n")
+
+
+def factory_copy(tree):
+    src = os.path.join(tree, FACTORY_REL)
+    try:
+        data = read_file(os.path.join(src, "WIFI"))
+    except OSError:
+        return None
+    if len(data) < SIZE:
+        return None
+    custom = os.path.join(src, "WIFI_CUSTOM")
+    if os.path.isfile(custom):
+        os.makedirs(NV_DIR, exist_ok=True)
+        with open(custom, "rb") as f, open(os.path.join(NV_DIR, "WIFI_CUSTOM"), "wb") as o:
+            o.write(f.read())
+    return data
+
+
+def factory_import():
+    """Find /data/nvram/APCFG/APRDEB/WIFI of the factory Android on the eMMC (read-only)."""
+    if FACTORY_DIR:
+        data = factory_copy(FACTORY_DIR)
+        return (data, "factory file (%s)" % FACTORY_DIR) if data else (None, None)
+    os.makedirs(MOUNTPOINT, exist_ok=True)
+    for dev in FACTORY_PARTS:
+        if not os.path.exists(dev):
+            continue
+        # ro + noload: no journal replay, nothing is written to the eMMC
+        r = subprocess.run(["mount", "-t", "ext4", "-o", "ro,noload", dev, MOUNTPOINT],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode != 0:
+            continue
+        try:
+            data = factory_copy(MOUNTPOINT)
+        finally:
+            subprocess.run(["umount", MOUNTPOINT], check=False)
+        if data:
+            return data, "factory file (%s)" % dev
+    return None, None
+
+
+def ensure():
+    data = None
+    if os.path.isfile(NV_FILE):
+        data = read_file(NV_FILE)
+        if len(data) < SIZE:
+            log("existing %s too short (%d bytes) - recreating" % (NV_FILE, len(data)))
+            data = None
+    if data is None:
+        data, source = factory_import()
+        if data:
+            log("imported %s: MAC %s" % (source, fmt(data[MAC_OFF:MAC_OFF + 6])))
+        else:
+            data = read_file(DEFAULT)
+            source = "MediaTek default"
+            log("no factory WiFi NVRAM file found - using the MediaTek default")
+        data = bytearray(data)
+        if not valid_mac(bytes(data[MAC_OFF:MAC_OFF + 6])):
+            mac, how = stable_mac()
+            data[MAC_OFF:MAC_OFF + 6] = mac
+            source += ", MAC from " + how
+            log("MAC %s (%s)" % (fmt(mac), how))
+        write_nvram(bytes(data), source)
+    elif not valid_mac(bytes(data[MAC_OFF:MAC_OFF + 6])):
+        mac, how = stable_mac()
+        log("MAC in %s is invalid - using %s (%s)" % (NV_FILE, fmt(mac), how))
+        data = bytearray(data)
+        data[MAC_OFF:MAC_OFF + 6] = mac
+        write_nvram(bytes(data), "existing file, MAC from " + how)
+    wanted = conf_value("WIFI_MAC")
+    if wanted:
+        mac = parse_mac(wanted)
+        if mac is None:
+            log("ignoring invalid WIFI_MAC=%s (printserv.conf)" % wanted)
+        elif data[MAC_OFF:MAC_OFF + 6] != mac:
+            set_mac(mac, "WIFI_MAC in printserv.conf")
+    return 0
+
+
+def set_mac(mac, why):
+    data = bytearray(read_file(NV_FILE))
+    data[MAC_OFF:MAC_OFF + 6] = mac
+    try:
+        source = open(SOURCE_FILE).read().strip().split(", MAC")[0]
+    except OSError:
+        source = "unknown"
+    write_nvram(bytes(data), "%s, MAC from %s" % (source, why))
+    log("MAC set to %s (%s); used at the next WiFi start" % (fmt(mac), why))
+
+
+def show():
+    try:
+        data = read_file(NV_FILE)
+    except OSError:
+        print("%s: missing (MAC is random on every boot)" % NV_FILE)
+        return 1
+    try:
+        source = open(SOURCE_FILE).read().strip()
+    except OSError:
+        source = "not created by printserv"
+    print("file:   %s (%d bytes)" % (NV_FILE, len(data)))
+    print("MAC:    %s" % fmt(data[MAC_OFF:MAC_OFF + 6]))
+    print("source: %s" % source)
+    try:
+        print("wlan0:  %s" % open("/sys/class/net/wlan0/address").read().strip())
+    except OSError:
+        pass
+    return 0
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "ensure":
+        return ensure()
+    if len(argv) >= 2 and argv[1] == "show":
+        return show()
+    if len(argv) == 3 and argv[1] == "set-mac":
+        mac = parse_mac(argv[2])
+        if mac is None:
+            print("invalid MAC (unicast, e.g. 02:12:34:56:78:9a): %s" % argv[2])
+            return 1
+        if not os.path.isfile(NV_FILE):
+            ensure()
+        set_mac(mac, "set-mac")
+        return 0
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,2 @@
+# printserv: members of group "sudo" may run any command (password required)
+%sudo ALL=(ALL:ALL) ALL

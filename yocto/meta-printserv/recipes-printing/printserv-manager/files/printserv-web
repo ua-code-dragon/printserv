@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""
+printserv-web – small web interface of the printserv print server.
+
+  * status of the server, the printers and the print queue (auto refresh)
+  * cancel single jobs or all jobs of a printer
+  * pause / resume a printer, reset a printer (cancel jobs + USB re-enumeration)
+  * print a test page, detect newly connected USB printers, restart CUPS
+  * link to the CUPS administration pages (add printers / drivers)
+
+Authentication: HTTP Basic against the system accounts; the user must be member
+of one of WEB_ADMIN_GROUPS (default: lpadmin sudo) – e.g. the predefined "admin".
+Configuration: /etc/printserv/printserv.conf (WEB_PORT, WEB_PUBLIC_STATUS ...).
+"""
+import base64
+import hashlib
+import html
+import json
+import os
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, "/usr/lib/printserv")
+import printserv_common as pc  # noqa: E402
+
+CFG = pc.load_config()
+ADMIN_GROUPS = tuple(CFG.get("WEB_ADMIN_GROUPS", "lpadmin sudo").split())
+PUBLIC_STATUS = CFG.get("WEB_PUBLIC_STATUS", "no").lower() in ("1", "yes", "true")
+VERSION = "1.0"
+
+_auth_cache = {}
+_auth_lock = threading.Lock()
+
+CSS = """
+body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:0;background:#f4f5f7;color:#1d2330}
+header{background:#24324a;color:#fff;padding:14px 24px;display:flex;align-items:center;justify-content:space-between}
+header h1{font-size:20px;margin:0}header a{color:#cfe0ff;margin-left:16px;text-decoration:none}
+main{max-width:1100px;margin:0 auto;padding:18px}
+section{background:#fff;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.08);padding:16px 20px;margin-bottom:18px}
+h2{font-size:16px;margin:0 0 12px}table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #eceef2;vertical-align:top}th{color:#5b6475;font-weight:600}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px 24px;font-size:14px}
+.k{color:#5b6475}.ok{color:#137333;font-weight:600}.warn{color:#b06000;font-weight:600}.bad{color:#c5221f;font-weight:600}
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600}
+.b-idle{background:#e6f4ea;color:#137333}.b-printing{background:#e8f0fe;color:#1a56c4}.b-stopped{background:#fce8e6;color:#c5221f}
+form{display:inline}button{border:1px solid #c5cad3;background:#fff;border-radius:5px;padding:5px 10px;margin:2px;cursor:pointer;font-size:13px}
+button:hover{background:#eef1f6}button.danger{border-color:#e3a19d;color:#c5221f}button.primary{border-color:#7da2e8;color:#1a56c4}
+.msg{padding:10px 14px;border-radius:6px;margin-bottom:16px;background:#e8f0fe;white-space:pre-wrap}.msg.err{background:#fce8e6}
+small{color:#5b6475}pre{background:#1d2330;color:#e6e9ef;padding:12px;border-radius:6px;overflow:auto;font-size:12px;max-height:600px}
+"""
+
+
+def esc(v):
+    return html.escape(str(v), quote=True)
+
+
+def kb(v):
+    v = int(v or 0)
+    return "%.1f MB" % (v / 1024.0) if v >= 1024 else "%d kB" % v
+
+
+def ts(v):
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return esc(v)
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(v)) if v else ""
+
+
+def collect_status():
+    data = {"time": time.time(), "version": VERSION}
+    try:
+        data["system"] = pc.system_status()
+    except Exception as exc:  # never break the page
+        data["system"] = {"error": str(exc)}
+    data["wifi"] = pc.wifi_status(CFG.get("WIFI_IFACE", "wlan0"))
+    data["services"] = pc.services_status()
+    data["usb_printers"] = pc.usb_printers()
+    try:
+        data["printers"] = pc.cups_get_printers()
+        data["default_printer"] = pc.cups_get_default()
+        data["jobs"] = pc.cups_get_jobs("not-completed")
+        data["completed_jobs"] = pc.cups_get_jobs("completed", limit=10)[:10]
+        data["cups_ok"] = True
+    except pc.IPPError as exc:
+        data.update(printers=[], jobs=[], completed_jobs=[], default_printer=None,
+                    cups_ok=False, cups_error=str(exc))
+    return data
+
+
+def render_dashboard(st, msg="", err=False, user=None):
+    s = st.get("system", {})
+    w = st.get("wifi", {})
+    mem = s.get("memory", {})
+    out = []
+    a = out.append
+    a("<!DOCTYPE html><html><head><meta charset='utf-8'><title>%s – printserv</title>"
+      "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<meta http-equiv='refresh' content='15;url=/'><style>%s</style></head><body>"
+      % (esc(s.get("hostname", "printserv")), CSS))
+    a("<header><h1>&#128424; %s <small style='color:#cfe0ff'>print server</small></h1><nav>"
+      "<a href='/'>Status</a><a href='/log'>Logs</a><a href='/cups-admin' target='_blank'>CUPS administration</a>"
+      "</nav></header><main>" % esc(s.get("hostname", "printserv")))
+    if msg:
+        a("<div class='msg%s'>%s</div>" % (" err" if err else "", esc(msg)))
+
+    # ---- printers --------------------------------------------------------
+    a("<section><h2>Printers</h2>")
+    if not st.get("cups_ok"):
+        a("<p class='bad'>CUPS is not reachable: %s</p>" % esc(st.get("cups_error", "")))
+    if st.get("printers"):
+        a("<table><tr><th>Queue</th><th>State</th><th>Device</th><th>Jobs</th><th>Actions</th></tr>")
+        for p in st["printers"]:
+            state = p["state"]
+            reasons = ", ".join(p["reasons"])
+            extra = []
+            if not p["accepting"]:
+                extra.append("<span class='bad'>rejecting jobs</span>")
+            if p["message"]:
+                extra.append(esc(p["message"]))
+            if reasons:
+                extra.append("<small>%s</small>" % esc(reasons))
+            default = " <small>(default)</small>" if p["name"] == st.get("default_printer") else ""
+            name = esc(p["name"])
+            a("<tr><td><b>%s</b>%s<br><small>%s</small></td>" % (name, default, esc(p["make_model"])))
+            a("<td><span class='badge b-%s'>%s</span><br>%s</td>" % (esc(state), esc(state), "<br>".join(extra)))
+            a("<td><small>%s</small></td><td>%s</td><td>" % (esc(p["device_uri"]), esc(p["queued"])))
+            a(action_button("testpage", "Print test page", printer=p["name"], cls="primary"))
+            if state == "stopped":
+                a(action_button("resume", "Resume", printer=p["name"]))
+            else:
+                a(action_button("pause", "Pause", printer=p["name"]))
+            a(action_button("cancel-all", "Cancel all jobs", printer=p["name"], cls="danger",
+                            confirm="Cancel ALL jobs of %s?" % p["name"]))
+            a(action_button("reset", "Reset printer", printer=p["name"], cls="danger",
+                            confirm="Cancel all jobs, re-initialise the USB connection and re-enable %s?" % p["name"]))
+            a("</td></tr>")
+        a("</table>")
+    elif st.get("cups_ok"):
+        a("<p class='warn'>No printer queue configured.</p>")
+    usb = st.get("usb_printers", [])
+    if usb:
+        a("<p><small>USB printer(s) connected: %s</small></p>" % esc(
+            ", ".join("%s %s [%s]" % (d["manufacturer"], d["product"], d["id"]) for d in usb)))
+    else:
+        a("<p class='warn'>No USB printer detected – check cable and power.</p>")
+    a("<p>%s %s <small>New printer models: add them in the "
+      "<a href='/cups-admin'>CUPS administration</a> (driver list or uploaded PPD file).</small></p></section>"
+      % (action_button("detect", "Detect USB printers"), action_button("restart-cups", "Restart print service",
+                                                                         confirm="Restart CUPS?")))
+
+    # ---- active jobs -----------------------------------------------------
+    a("<section><h2>Print queue</h2>")
+    jobs = st.get("jobs", [])
+    if jobs:
+        a("<table><tr><th>Job</th><th>Printer</th><th>Document</th><th>Owner</th><th>Size</th>"
+          "<th>Submitted</th><th>State</th><th></th></tr>")
+        for j in jobs:
+            a("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s<br><small>%s</small></td><td>%s</td><td>%s</td>"
+              "<td>%s<br><small>%s</small></td><td>%s</td></tr>"
+              % (esc(j["id"]), esc(j["printer"]), esc(j["name"]), esc(j["user"]), esc(j["host"]),
+                 kb(j["size_kb"]), ts(j["created"]), esc(j["state"]),
+                 esc(j["message"] or ", ".join(j["reasons"])),
+                 action_button("cancel", "Cancel", job=j["id"], cls="danger")))
+        a("</table>")
+    else:
+        a("<p class='ok'>The queue is empty.</p>")
+    done = st.get("completed_jobs", [])
+    if done:
+        a("<details><summary><small>Last finished jobs</small></summary><table>"
+          "<tr><th>Job</th><th>Printer</th><th>Document</th><th>Owner</th><th>Finished</th><th>State</th></tr>")
+        for j in done:
+            a("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+              % (esc(j["id"]), esc(j["printer"]), esc(j["name"]), esc(j["user"]), ts(j["completed"]),
+                 esc(j["state"])))
+        a("</table></details>")
+    a("</section>")
+
+    # ---- system --------------------------------------------------------------
+    total = mem.get("total_kb", 0)
+    avail = mem.get("available_kb", 0)
+    disk = s.get("disk", {})
+    wifi_state = w.get("wpa_state", "not running")
+    wifi_cls = "ok" if wifi_state == "COMPLETED" else "warn"
+    a("<section><h2>System</h2><div class='grid'>")
+    for k, v in [
+        ("Host name", esc(s.get("hostname", ""))),
+        ("IP address", esc(", ".join("%s (%s)" % (x["addr"], x["iface"]) for x in s.get("addresses", [])) or "–")),
+        ("WiFi", "<span class='%s'>%s</span> %s" % (wifi_cls, esc(w.get("ssid", "")) or "–", esc(wifi_state))),
+        ("Signal", esc(("%s dBm" % w["signal_dbm"]) if w.get("signal_dbm") else "–")),
+        ("Uptime", esc(s.get("uptime", ""))),
+        ("Load", esc(" ".join(s.get("load", [])))),
+        ("Memory free", "%s of %s" % (kb(avail), kb(total))),
+        ("SD card free", "%s MB of %s MB" % (esc(disk.get("free_mb", "?")), esc(disk.get("total_mb", "?")))),
+        ("Temperature", esc("%s °C" % s["temperature_c"]) if s.get("temperature_c") else "–"),
+        ("Kernel", esc(s.get("kernel", ""))),
+        ("Software", esc(s.get("distro", ""))),
+        ("Time", esc(s.get("time", ""))),
+    ]:
+        a("<div><span class='k'>%s:</span> %s</div>" % (k, v))
+    a("</div><h2 style='margin-top:14px'>Services</h2><div class='grid'>")
+    for svc in st.get("services", []):
+        a("<div><span class='%s'>%s</span> %s <small>%s</small></div>"
+          % ("ok" if svc["running"] else "bad", "&#9679;", esc(svc["name"]), esc(svc["desc"])))
+    a("</div></section>")
+    a("<p><small>printserv %s · page refreshes every 15 s%s</small></p></main></body></html>"
+      % (VERSION, (" · logged in as %s" % esc(user)) if user else ""))
+    return "".join(out)
+
+
+def action_button(action, label, cls="", confirm=None, **fields):
+    hidden = "".join("<input type='hidden' name='%s' value='%s'>" % (esc(k), esc(v)) for k, v in fields.items())
+    onsub = " onsubmit=\"return confirm('%s')\"" % esc(confirm).replace("&#x27;", "\\'") if confirm else ""
+    return ("<form method='post' action='/action'%s><input type='hidden' name='action' value='%s'>%s"
+            "<button class='%s'>%s</button></form>" % (onsub, esc(action), hidden, cls, esc(label)))
+
+
+def do_action(form):
+    action = form.get("action", "")
+    printer = form.get("printer", "")
+    job = form.get("job", "")
+    if printer and not pc.valid_printer_name(printer):
+        return False, "Invalid printer name"
+    if action == "cancel":
+        if not job.isdigit():
+            return False, "Invalid job id"
+        rc, out, err = pc.cancel_job(job)
+        return rc == 0, "Job %s cancelled." % job if rc == 0 else "Cancel failed: %s" % (err or out)
+    if action == "cancel-all":
+        rc, out, err = pc.cancel_all_jobs(printer)
+        return rc == 0, "All jobs of %s cancelled." % printer if rc == 0 else "Failed: %s" % (err or out)
+    if action == "pause":
+        rc, out, err = pc.pause_printer(printer)
+        return rc == 0, "%s paused." % printer if rc == 0 else "Failed: %s" % (err or out)
+    if action == "resume":
+        rc, out, err = pc.resume_printer(printer)
+        return rc == 0, "%s resumed." % printer if rc == 0 else "Failed: %s" % (err or out)
+    if action == "testpage":
+        rc, out, err = pc.print_file(printer, pc.make_testpage(printer), "printserv test page")
+        return rc == 0, ("Test page sent to %s. %s" % (printer, out.strip())) if rc == 0 else "Failed: %s" % (err or out)
+    if action == "reset":
+        uri = ""
+        try:
+            for p in pc.cups_get_printers():
+                if p["name"] == printer:
+                    uri = p["device_uri"]
+        except pc.IPPError:
+            pass
+        ok, log = pc.reset_printer(printer, uri)
+        return ok, "Reset of %s:\n  %s" % (printer, "\n  ".join(log))
+    if action == "restart-cups":
+        rc, out, err = pc.restart_cups()
+        time.sleep(2)
+        return rc == 0, "Print service restarted." if rc == 0 else "Restart failed: %s" % (err or out)
+    if action == "detect":
+        rc, out, err = pc.run(["/usr/sbin/printserv-printer-setup", "--auto"], timeout=120)
+        return rc == 0, (out.strip() or "Detection finished.") if rc == 0 else "Detection failed: %s" % (err or out)
+    return False, "Unknown action"
+
+
+def read_logs():
+    parts = []
+    for title, path in [("CUPS error_log", "/var/log/cups/error_log"),
+                        ("System log", "/var/log/messages"),
+                        ("Samba", "/var/log/samba/log.smbd")]:
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 24000))
+                text = f.read().decode("utf-8", "replace").splitlines()[-150:]
+        except OSError:
+            text = ["(not available)"]
+        parts.append((title, "\n".join(text)))
+    return parts
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "printserv-web/" + VERSION
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    # -- helpers ------------------------------------------------------------
+    def send(self, code, body, ctype="text/html; charset=utf-8", headers=None):
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def authenticated_user(self):
+        hdr = self.headers.get("Authorization", "")
+        if not hdr.startswith("Basic "):
+            return None
+        key = hashlib.sha256(hdr.encode()).hexdigest()
+        now = time.time()
+        with _auth_lock:
+            hit = _auth_cache.get(key)
+            if hit and hit[1] > now:
+                return hit[0]
+        try:
+            user, pw = base64.b64decode(hdr[6:]).decode("utf-8").split(":", 1)
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if pc.check_password(user, pw, ADMIN_GROUPS):
+            with _auth_lock:
+                _auth_cache[key] = (user, now + 300)
+            return user
+        time.sleep(1)  # slow down guessing
+        return None
+
+    def require_auth(self):
+        user = self.authenticated_user()
+        if user is None:
+            self.send(401, "<h1>401 – login required</h1><p>Use the printserv admin account.</p>",
+                      headers={"WWW-Authenticate": 'Basic realm="printserv", charset="UTF-8"'})
+        return user
+
+    def same_origin(self):
+        host = self.headers.get("Host", "")
+        for h in ("Origin", "Referer"):
+            v = self.headers.get(h)
+            if v:
+                return urllib.parse.urlparse(v).netloc == host
+        return True
+
+    # -- routes -------------------------------------------------------------
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path)
+        if path.path == "/api/status":
+            if not PUBLIC_STATUS and self.require_auth() is None:
+                return
+            return self.send(200, json.dumps(collect_status(), indent=1, default=str), "application/json")
+        if path.path == "/cups-admin":
+            host = self.headers.get("Host", "").split(":")[0] or "localhost"
+            return self.send(302, "", headers={"Location": "http://%s:631/admin" % host})
+        if path.path == "/favicon.ico":
+            return self.send(404, "")
+        user = None
+        if not PUBLIC_STATUS or path.path == "/log":
+            user = self.require_auth()
+            if user is None:
+                return
+        if path.path == "/":
+            q = urllib.parse.parse_qs(path.query)
+            msg = q.get("msg", [""])[0][:2000]
+            err = q.get("err", ["0"])[0] == "1"
+            return self.send(200, render_dashboard(collect_status(), msg, err, user))
+        if path.path == "/log":
+            body = ["<!DOCTYPE html><html><head><meta charset='utf-8'><title>printserv logs</title>"
+                    "<style>%s</style></head><body><header><h1>Logs</h1><nav><a href='/'>Status</a></nav>"
+                    "</header><main>" % CSS]
+            for title, text in read_logs():
+                body.append("<section><h2>%s</h2><pre>%s</pre></section>" % (esc(title), esc(text)))
+            body.append("</main></body></html>")
+            return self.send(200, "".join(body))
+        self.send(404, "<h1>404</h1>")
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        user = self.require_auth()
+        if user is None:
+            return
+        if not self.same_origin():
+            return self.send(403, "<h1>403 – cross-site request refused</h1>")
+        length = min(int(self.headers.get("Content-Length", "0") or 0), 65536)
+        raw = self.rfile.read(length).decode("utf-8", "replace")
+        form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+        if path != "/action":
+            return self.send(404, "<h1>404</h1>")
+        try:
+            ok, msg = do_action(form)
+        except Exception as exc:
+            ok, msg = False, "Error: %s" % exc
+        sys.stderr.write("action %s by %s: %s\n" % (form.get("action"), user, msg.splitlines()[0] if msg else ""))
+        loc = "/?" + urllib.parse.urlencode({"msg": msg, "err": "0" if ok else "1"})
+        self.send(303, "", headers={"Location": loc})
+
+
+def main():
+    port = int(CFG.get("WEB_PORT", "80"))
+    addr = CFG.get("WEB_LISTEN", "")
+    httpd = ThreadingHTTPServer((addr, port), Handler)
+    httpd.daemon_threads = True
+    sys.stderr.write("printserv-web listening on %s:%d\n" % (addr or "*", port))
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

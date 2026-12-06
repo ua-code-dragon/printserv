@@ -1,0 +1,3 @@
+# printserv: when a USB printer is plugged in, create a CUPS queue for it
+# (if none exists and a driver is available).
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTR{bInterfaceClass}=="07", RUN+="/usr/sbin/printserv-printer-setup --hotplug"

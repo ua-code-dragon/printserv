@@ -1,0 +1,72 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          mt6572-wifi
+# Required-Start:    $local_fs
+# Required-Stop:
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Power up the MT6572 CONSYS WiFi and create wlan0
+### END INIT INFO
+#
+# Sequence taken from the Orange Pi 3G-IoT vendor rc.local:
+#   wmt_loader; mknod /dev/wmtWifi c 153 0; mknod /dev/stpwmt c 190 0;
+#   6620_launcher -p /system/etc/firmware &; sleep 1; echo 1 > /dev/wmtWifi
+
+FWDIR=/system/etc/firmware
+PIDFILE=/var/run/6620_launcher.pid
+IFACE=wlan0
+
+log() { echo "mt6572-wifi: $*"; logger -t mt6572-wifi "$*" 2>/dev/null || true; }
+
+mknod_if_missing() { # name major minor
+    [ -c "/dev/$1" ] || mknod "/dev/$1" c "$2" "$3"
+}
+
+start() {
+    if [ -d /sys/class/net/$IFACE ]; then
+        log "$IFACE already present"
+        return 0
+    fi
+    # MAC address + calibration: the driver reads /data/nvram/APCFG/APRDEB/WIFI when WiFi is
+    # powered on; without it the firmware uses a random MAC on every boot
+    /usr/sbin/mt6572-wifi-nvram ensure || log "WiFi NVRAM file could not be prepared"
+    log "loading WMT (chip detection)"
+    /usr/sbin/wmt_loader >/dev/null 2>&1 || log "wmt_loader returned $?"
+    mknod_if_missing wmtWifi 153 0
+    mknod_if_missing stpwmt 190 0
+    log "starting 6620_launcher (firmware patches from $FWDIR)"
+    start-stop-daemon -S -b -m -p $PIDFILE -x /usr/sbin/6620_launcher -- -p $FWDIR
+    # Wait for the WMT core to come up, then power on WiFi
+    i=0
+    while [ $i -lt 20 ]; do
+        sleep 1
+        echo 1 > /dev/wmtWifi 2>/dev/null && break
+        i=$((i + 1))
+    done
+    i=0
+    while [ ! -d /sys/class/net/$IFACE ] && [ $i -lt 20 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ -d /sys/class/net/$IFACE ]; then
+        log "$IFACE is up"
+    else
+        log "ERROR: $IFACE did not appear"
+        return 1
+    fi
+}
+
+stop() {
+    echo 0 > /dev/wmtWifi 2>/dev/null || true
+    start-stop-daemon -K -q -p $PIDFILE 2>/dev/null || true
+    rm -f $PIDFILE
+}
+
+case "$1" in
+    start)   start ;;
+    stop)    stop ;;
+    restart) stop; sleep 1; start ;;
+    status)  [ -d /sys/class/net/$IFACE ] && echo "$IFACE present" || { echo "$IFACE missing"; exit 3; } ;;
+    *) echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac
+exit 0

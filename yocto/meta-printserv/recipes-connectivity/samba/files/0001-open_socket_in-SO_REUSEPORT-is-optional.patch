@@ -1,0 +1,25 @@
+From: printserv
+Subject: [PATCH] open_socket_in: SO_REUSEPORT is optional
+
+Linux kernels before 3.9 (e.g. the Orange Pi 3G-IoT / MT6572 vendor kernel 3.4) do not
+support SO_REUSEPORT; setsockopt() fails with ENOPROTOOPT and smbd/nmbd then panic with
+"open_sockets_smbd() failed" / "open_socket_in failed: Protocol not available".
+
+Upstream-Status: Inappropriate [old kernel]
+---
+--- a/source3/lib/util_sock.c
++++ b/source3/lib/util_sock.c
+@@ -290,7 +290,12 @@
+ #ifdef SO_REUSEPORT
+ 	ret = setsockopt(
+ 		sock, SOL_SOCKET, SO_REUSEPORT, (char *)&val, sizeof(val));
+-	if (ret == -1) {
++	if (ret == -1 && (errno == ENOPROTOOPT || errno == EINVAL)) {
++		/* kernel < 3.9 has no SO_REUSEPORT: not needed for a single server */
++		DBG_DEBUG("setsockopt(SO_REUSEPORT) not supported: %s\n",
++			  strerror(errno));
++		ret = 0;
++	} else if (ret == -1) {
+ 		ret = -errno;
+ 		DBG_DEBUG("setsockopt(SO_REUSEPORT) failed: %s\n",
+ 			  strerror(errno));

@@ -1,0 +1,21 @@
+printserv: SD card slot (msdc1) without UHS-I
+
+With MSDC_UHS1|MSDC_DDR the MT6572 SD host switches UHS-I cards to 1.8 V SDR104 (200 MHz).
+On the Orange Pi 3G-IoT-B this gives continuous CRC errors and re-tuning on msdc1. Use plain
+high speed (3.3 V, 50 MHz). The compiled copy is output/obj/CUSTGEN/... (refreshed by
+build-bsp-in-container.sh after patching). Applies with patch -p1 -d external.
+
+--- a/hexing72_cwet_kk/CUSTGEN/custom/kernel/core/board.c
++++ b/hexing72_cwet_kk/CUSTGEN/custom/kernel/core/board.c
+@@ -466,7 +466,10 @@
+ #define MSDC_SDCARD_FLAG  (MSDC_SYS_SUSPEND | MSDC_REMOVABLE | MSDC_HIGHSPEED)
+ #define MSDC_EMMC_FLAG	  (MSDC_SYS_SUSPEND | MSDC_HIGHSPEED)
+ #else
+-#define MSDC_SDCARD_FLAG  (MSDC_SYS_SUSPEND | /* MSDC_CD_PIN_EN | MSDC_REMOVABLE |*/ MSDC_HIGHSPEED| MSDC_UHS1 |MSDC_DDR)
++/* printserv: no UHS-I (1.8 V SDR50/SDR104 up to 200 MHz, DDR50) on the SD card slot: on the
++ * Orange Pi 3G-IoT-B it produces continuous CRC errors and re-tuning (msdc1 "XXX CMD<25>
++ * Error<-5>", "TUNE WRITE"). High speed (3.3 V, 50 MHz) is reliable and fast enough. */
++#define MSDC_SDCARD_FLAG  (MSDC_SYS_SUSPEND | /* MSDC_CD_PIN_EN | MSDC_REMOVABLE |*/ MSDC_HIGHSPEED)
+ #define MSDC_EMMC_FLAG	  (MSDC_SYS_SUSPEND | MSDC_HIGHSPEED | MSDC_UHS1 |MSDC_DDR)
+ #endif
+ 

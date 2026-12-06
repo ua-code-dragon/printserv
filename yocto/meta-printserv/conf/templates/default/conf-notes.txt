@@ -1,0 +1,7 @@
+
+printserv build environment (Yocto 5.0 scarthgap)
+
+Image target:
+    printserv-image     - complete print server root filesystem (SD card image)
+
+Run:  bitbake printserv-image
