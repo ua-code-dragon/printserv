@@ -1,0 +1,45 @@
+# printserv – only sources, scripts and documentation are tracked.
+# The BSP sources and the Yocto build live in Docker volumes (printserv-bsp,
+# printserv-yocto), not in this directory.
+
+# --- build results -------------------------------------------------------------
+# kernel/bootloaders (output/bsp), root file system (output/yocto), release packages
+# (output/release), test logs (output/test), eMMC backups and boot logs (output/board –
+# the backups contain the board's factory NVRAM data: never publish them)
+/output/
+
+# Yocto layers / build directories, should one ever be created inside the tree
+/yocto/layers/
+/yocto/build*/
+build/
+sstate-cache/
+downloads/
+
+# images, eMMC dumps and archives anywhere in the tree
+*.img
+*.ext4
+*.tar.gz
+emmc-*.bin
+verify-*.bin
+
+# --- locally installed third-party tools -----------------------------------------
+# mtkclient checkout + Python venv (scripts/tools/install-mtkclient-macos.sh)
+/mtkclient/
+/tools/
+
+# --- local assistant and task files ----------------------------------------------
+CLAUDE.md
+.claude/
+/task.md
+
+# --- Python, editors, OS ---------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+._*
+*.swp
+*~
+.vscode/
+.idea/
